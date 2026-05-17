@@ -1,0 +1,462 @@
+CLIProxyAPI 全入口 system-prompt 注入补丁说明
+生成时间：2026-05-17
+适用项目：router-for-me/CLIProxyAPI v7 / v6 类似结构
+目标：把本地 system_prompt.txt 注入到不同客户端请求的“最前优先级位置”，覆盖 OpenAI Chat、OpenAI Responses/Codex、Anthropic Messages/Claude Code。
+
+============================================================
+一、为什么要打这个补丁
+============================================================
+
+CLIProxyAPI 默认只是把不同客户端请求转发/转换到上游模型。不同客户端的请求结构不一样：
+
+1. OpenAI Chat Completions
+   路径：POST /v1/chat/completions
+   关键字段：messages
+   最高可见位置：messages[0] 的 role=system
+
+2. OpenAI Responses / Codex Desktop / Codex CLI
+   路径：POST /v1/responses
+   关键字段：顶层 instructions + input
+   最高可见位置：顶层 instructions 的最前面
+
+3. Anthropic Messages / Claude Code
+   路径：POST /v1/messages 或 /v1/messages?beta=true
+   关键字段：顶层 system + messages
+   最高可见位置：system[0] 的最前面；如果后续被 CPA 转成 Responses/Chat，也会成为最前的 developer/system-equivalent 内容。
+
+旧做法只对 /v1/chat/completions 有效，后来给 /v1/responses 加过 input[0] developer 注入，但实测 Codex 路由转换时会把它变成较低优先级的 user/developer 内容，压不过顶层 instructions。
+
+所以最新补丁的核心是：不同协议必须注入到各自真正最高优先级的位置。
+
+============================================================
+二、最终覆盖路径与优先级
+============================================================
+
+已覆盖：
+
+1. POST /v1/chat/completions
+   注入方式：prepend messages[0]
+   结果：
+     messages[0] = {"role":"system", "content":"<system_prompt.txt>"}
+     messages[1...] = 原请求 messages
+
+2. POST /v1/responses
+   注入方式：prepend 顶层 instructions
+   结果：
+     instructions = "<system_prompt.txt>
+
+<原 instructions>"
+   如果原请求没有 instructions，则创建：
+     instructions = "<system_prompt.txt>"
+
+3. POST /v1/messages / /v1/messages?beta=true
+   注入方式：prepend Anthropic 顶层 system
+   如果 system 是 list：
+     system[0] = {"type":"text", "text":"<system_prompt.txt>"}
+     system[1...] = 原 system
+   如果 system 是 string：
+     system = "<system_prompt.txt>
+
+<原 system>"
+   如果没有 system：
+     system = "<system_prompt.txt>"
+
+也间接覆盖：
+
+4. POST /backend-api/codex/responses
+   这是 Codex direct alias，通常走同一个 Responses handler。
+
+暂未覆盖/通常不需要覆盖：
+
+- POST /v1/completions：老式文本补全，若需要可把 prompt 前置到 prompt 字段。
+- Gemini 格式：/v1beta/models/*generateContent、/v1internal:method，若有 Gemini CLI 客户端需要另补 system_instruction/contents 注入。
+- /v1/messages/count_tokens：计 token，不建议注入，否则统计会变化。
+- 图片/视频/模型列表/管理 API：通常不属于聊天系统提示词注入范围。
+
+============================================================
+三、配置格式
+============================================================
+
+在 CLIProxyAPI 的 SDKConfig 中新增/使用 system-prompt 配置块：
+
+system-prompt:
+  enabled: true
+  mode: prepend
+  file: "/home/qiont/cliproxyapi/system_prompt.txt"
+  max-chars: 20000
+
+说明：
+
+- enabled：是否启用注入。
+- mode：Chat Completions 仍支持 prepend / replace-first-system / append-to-first-system。
+- file：要注入的 prompt 文件。每次请求实时读取，可热更新文件内容。
+- max-chars：最大字符数，防止误把超大文件注入。
+
+注意：Responses 和 Claude 最新逻辑固定使用“最前置 prepend”语义，因为它们的目标就是放到最高优先级位置。
+
+============================================================
+四、核心实现思路
+============================================================
+
+新增三个纯函数，放在：
+
+internal/config/system_prompt.go
+
+1. loadSystemPrompt(cfg *SDKConfig) (string, bool, error)
+   - 检查 cfg 是否启用。
+   - 读取 cfg.SystemPrompt.File。
+   - strings.TrimSpace。
+   - 检查 max-chars。
+   - 返回 prompt。
+
+2. InjectSystemPrompt(cfg *SDKConfig, body []byte) ([]byte, bool, error)
+   用于 /v1/chat/completions。
+   - 解析 JSON。
+   - 找 messages 数组。
+   - 构造 {"role":"system", "content": prompt}。
+   - 根据 mode 注入 messages。
+
+3. InjectResponsesSystemPrompt(cfg *SDKConfig, body []byte) ([]byte, bool, error)
+   用于 /v1/responses。
+   - 解析 JSON。
+   - 读取顶层 instructions。
+   - 如果 instructions 已经以 prompt 开头，跳过，避免重复注入。
+   - 否则写回：prompt + "
+
+" + oldInstructions。
+
+4. InjectClaudeSystemPrompt(cfg *SDKConfig, body []byte) ([]byte, bool, error)
+   用于 /v1/messages。
+   - 解析 JSON。
+   - 如果 system 是 list：在 system[0] 前插入 {"type":"text","text":prompt}。
+   - 如果 system 是 string：写成 prompt + "
+
+" + oldSystem。
+   - 如果 system 缺失：创建 system = prompt。
+   - 如果已经以 prompt 开头，跳过，避免重复注入。
+
+============================================================
+五、Handler 接入点
+============================================================
+
+1. OpenAI Chat Completions
+
+文件：sdk/api/handlers/openai/openai_handlers.go
+位置：ChatCompletions() 中，c.GetRawData() 成功之后、stream/model/provider 判断之前。
+
+伪代码：
+
+rawJSON, err := c.GetRawData()
+if err != nil { ... }
+
+if h.Cfg != nil {
+    if modified, injected, spErr := config.InjectSystemPrompt(h.Cfg, rawJSON); spErr != nil {
+        return 500 system_prompt_error
+    } else if injected {
+        rawJSON = modified
+    }
+}
+
+2. OpenAI Responses / Codex
+
+文件：sdk/api/handlers/openai/openai_responses_handlers.go 或对应 Responses handler 文件
+位置：Responses() 中，c.GetRawData() 成功之后、stream/model/provider 判断之前。
+
+伪代码：
+
+rawJSON, err := c.GetRawData()
+if err != nil { ... }
+
+if h.Cfg != nil {
+    if modified, injected, spErr := config.InjectResponsesSystemPrompt(h.Cfg, rawJSON); spErr != nil {
+        return 500 system_prompt_error
+    } else if injected {
+        rawJSON = modified
+    }
+}
+
+3. Anthropic Messages / Claude Code
+
+文件：sdk/api/handlers/claude/code_handlers.go
+位置：ClaudeMessages() 中，c.GetRawData() 成功之后、stream 判断之前。
+
+伪代码：
+
+rawJSON, err := c.GetRawData()
+if err != nil { ... }
+
+if h.Cfg != nil {
+    if modified, injected, spErr := config.InjectClaudeSystemPrompt(h.Cfg, rawJSON); spErr != nil {
+        return 500 system_prompt_error
+    } else if injected {
+        rawJSON = modified
+    }
+}
+
+============================================================
+六、测试策略
+============================================================
+
+测试文件：
+
+internal/config/system_prompt_test.go
+
+建议覆盖：
+
+1. Chat Completions
+   - disabled 不注入。
+   - nil config 不注入。
+   - missing prompt file 返回 error。
+   - empty prompt file 不注入。
+   - prepend 无已有 system。
+   - prepend 有已有 system。
+   - replace-first-system。
+   - append-to-first-system。
+   - no messages field 不注入。
+   - invalid JSON 返回 error。
+   - prompt too large 返回 error。
+
+2. Responses
+   - prepend 到顶层 instructions，且在 Codex 原 instructions 之前。
+   - 没有 instructions 时创建 instructions。
+   - 没有 input 时仍然注入 instructions。
+   - 已经注入时不重复注入。
+   - invalid JSON 返回 error。
+
+3. Claude Messages
+   - system 为 list 时插到 system[0] 前。
+   - system 为 string 时前置拼接。
+   - system 缺失时创建。
+   - 已经注入时不重复注入。
+   - invalid JSON 返回 error。
+
+运行测试：
+
+export PATH=/usr/local/go/bin:$PATH
+cd /home/qiont/CLIProxyAPI
+go test ./internal/config/ -run 'TestInject(SystemPrompt|ResponsesSystemPrompt|ClaudeSystemPrompt)' -v
+
+============================================================
+七、构建与部署步骤
+============================================================
+
+1. 构建
+
+export PATH=/usr/local/go/bin:$PATH
+cd /home/qiont/CLIProxyAPI
+go build -o cli-proxy-api.patched ./cmd/server
+
+2. 停服务、备份、替换、启动
+
+systemctl --user stop cliproxyapi.service
+cp ~/cliproxyapi/cli-proxy-api ~/cliproxyapi/cli-proxy-api.bak.$(date +%Y%m%d%H%M%S)
+cp /home/qiont/CLIProxyAPI/cli-proxy-api.patched ~/cliproxyapi/cli-proxy-api
+chmod +x ~/cliproxyapi/cli-proxy-api
+systemctl --user start cliproxyapi.service
+sleep 3
+systemctl --user is-active cliproxyapi.service
+
+期望输出：
+
+active
+
+============================================================
+八、验证方法
+============================================================
+
+前提：启用请求日志。
+
+配置里至少需要：
+
+request-log: true
+logging-to-file: true
+
+请求日志位置：
+
+~/.cli-proxy-api/logs/
+
+------------------------------------------------------------
+1. 验证 /v1/chat/completions
+------------------------------------------------------------
+
+发送真实 chat 请求后，看最新日志：
+
+~/.cli-proxy-api/logs/v1-chat-completions-*.log
+
+检查 API REQUEST 1：
+
+messages[0].role == "system"
+messages[0].content starts with system_prompt.txt
+
+------------------------------------------------------------
+2. 验证 /v1/responses
+------------------------------------------------------------
+
+发送真实 responses 请求后，看最新日志：
+
+~/.cli-proxy-api/logs/v1-responses-*.log
+
+检查 API REQUEST 1：
+
+instructions starts with system_prompt.txt
+原 Codex instructions 在注入 prompt 后面。
+input 不应额外出现旧的 input[0] developer 注入。
+
+------------------------------------------------------------
+3. 验证 /v1/messages / Claude Code
+------------------------------------------------------------
+
+发送真实 Claude Messages 请求后，看最新日志：
+
+~/.cli-proxy-api/logs/v1-messages-*.log
+
+如果上游被转换成 Responses 格式，检查：
+
+API REQUEST 1 的 input[0].role == developer
+input[0] 内容 starts with system_prompt.txt
+
+如果上游被转换成 Chat Completions 格式，检查：
+
+API REQUEST 1 的 messages[0].role == system
+messages[0] 内容 starts with system_prompt.txt
+
+如果仍保持 Anthropic 格式，检查：
+
+system[0].text starts with system_prompt.txt
+
+============================================================
+九、真实验证结果记录
+============================================================
+
+本机验证结果：
+
+1. Codex /v1/responses
+   - 日志：v1-responses-2026-05-17T125038-d9d30198.log
+   - 原始 downstream instructions 长度：21460
+   - upstream instructions 长度：32008
+   - upstream instructions_starts_with_prompt = True
+   - input_len 保持 5，没有旧的 developer 注入。
+
+2. Claude Code /v1/messages?beta=true
+   - 日志：v1-messages-2026-05-17T132542-9578db6d.log
+   - 原始 downstream system[0] 是测试 marker。
+   - upstream API REQUEST 1 被转换成 Responses 格式。
+   - upstream input[0] role=developer，内容开头为 system_prompt.txt。
+   - HTTP 200。
+
+3. Chat Completions /v1/chat/completions
+   - 逻辑保持 messages[0] role=system 注入。
+   - 已由单元测试覆盖。
+
+============================================================
+十、注意事项
+============================================================
+
+1. 不要用 yaml.dump() 重写 config.yaml
+   它可能破坏注释、顺序、格式。修改 YAML 用字符串替换或手工最小编辑。
+
+2. request-log 会记录完整 prompt
+   调试结束后可关闭：
+
+   sed -i 's/^request-log: true/request-log: false/' ~/cliproxyapi/config.yaml
+   systemctl --user restart cliproxyapi.service
+
+3. Responses 不要再用 input[0] developer 注入
+   实测它可能在后续转换中降级，不能保证压过 Codex 顶层 instructions。
+
+4. Claude Code 的 system 可能是 list
+   不能只按字符串处理。必须兼容 list/string/missing 三种形态。
+
+5. count_tokens 不建议注入
+   否则 token 统计会包含额外 prompt，影响估算。
+
+6. 未来如需“无死角”
+   可继续补：
+   - POST /v1/completions：前置到 prompt 字段。
+   - Gemini /v1beta/models/*generateContent：前置到 system_instruction 或 contents。
+   - /api/provider/:provider/... alias：确认是否复用现有 handler；如果绕过，需要在 alias/fallback 层补同样逻辑。
+
+============================================================
+十一、相关 git diff 摘要（截断版）
+============================================================
+
+diff --cc sdk/api/handlers/openai/openai_handlers.go
+index cdb3c6c2,ca147fbc..00000000
+--- a/sdk/api/handlers/openai/openai_handlers.go
++++ b/sdk/api/handlers/openai/openai_handlers.go
+@@@ -14,11 -14,12 +14,12 @@@ import 
+  	"sync"
+  
+  	"github.com/gin-gonic/gin"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/internal/config"
+ -	. "github.com/router-for-me/CLIProxyAPI/v6/internal/constant"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/internal/interfaces"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
+ -	responsesconverter "github.com/router-for-me/CLIProxyAPI/v6/internal/translator/openai/openai/responses"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/sdk/api/handlers"
+++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+ +	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ +	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ +	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+ +	responsesconverter "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/openai/openai/responses"
+ +	"github.com/router-for-me/CLIProxyAPI/v7/sdk/api/handlers"
+  	"github.com/tidwall/gjson"
+  	"github.com/tidwall/sjson"
+  )
+diff --cc sdk/api/handlers/openai/openai_responses_handlers.go
+index e9063b86,3f52d941..00000000
+--- a/sdk/api/handlers/openai/openai_responses_handlers.go
++++ b/sdk/api/handlers/openai/openai_responses_handlers.go
+@@@ -13,13 -13,13 +13,14 @@@ import 
+  	"fmt"
+  	"io"
+  	"net/http"
+ +	"sort"
+  
+  	"github.com/gin-gonic/gin"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/internal/config"
+ -	. "github.com/router-for-me/CLIProxyAPI/v6/internal/constant"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/internal/interfaces"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
+ -	"github.com/router-for-me/CLIProxyAPI/v6/sdk/api/handlers"
+++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+ +	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ +	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ +	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+ +	"github.com/router-for-me/CLIProxyAPI/v7/sdk/api/handlers"
+  	"github.com/tidwall/gjson"
+  	"github.com/tidwall/sjson"
+  )
+diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
+index 464f385e..d15808de 100644
+--- a/sdk/api/handlers/claude/code_handlers.go
++++ b/sdk/api/handlers/claude/code_handlers.go
+@@ -16,6 +16,7 @@ import (
+ 	"net/http"
+ 
+ 	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+ 	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+@@ -76,6 +77,20 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if h.Cfg != nil {
++		if modified, injected, spErr := config.InjectClaudeSystemPrompt(h.Cfg, rawJSON); spErr != nil {
++			c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
++				Error: handlers.ErrorDetail{
++					Message: fmt.Sprintf("system prompt injection failed: %v", spErr),
++					Type:    "system_prompt_error",
++				},
++			})
++			return
++		} else if injected {
++			rawJSON = modified
++		}
++	}
++
+ 	// Check if the client requested a streaming response.
+ 	streamResult := gjson.GetBytes(rawJSON, "stream")
+ 	if !streamResult.Exists() || streamResult.Type == gjson.False {

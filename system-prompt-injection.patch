@@ -1,0 +1,723 @@
+diff --git a/config.example.yaml b/config.example.yaml
+index 464f97e..9b8e86f 100644
+--- a/config.example.yaml
++++ b/config.example.yaml
+@@ -434,3 +434,12 @@ nonstream-keepalive-interval: 0
+ #       params: # JSON paths (gjson/sjson syntax) to remove from the payload
+ #         - "generationConfig.thinkingConfig.thinkingBudget"
+ #         - "generationConfig.responseJsonSchema"
++
++# Optional system prompt injection for OpenAI-compatible /v1/chat/completions.
++# Disabled by default. When enabled, the prompt file content is inserted into messages.
++# system-prompt:
++#   enabled: false
++#   # prepend | replace-first-system | append-to-first-system
++#   mode: prepend
++#   file: ""
++#   max-chars: 20000
+diff --git a/internal/config/sdk_config.go b/internal/config/sdk_config.go
+index 48c0fe5..52945ea 100644
+--- a/internal/config/sdk_config.go
++++ b/internal/config/sdk_config.go
+@@ -44,6 +44,22 @@ type SDKConfig struct {
+ 	// NonStreamKeepAliveInterval controls how often blank lines are emitted for non-streaming responses.
+ 	// <= 0 disables keep-alives. Value is in seconds.
+ 	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval,omitempty" json:"nonstream-keepalive-interval,omitempty"`
++
++	// SystemPrompt configures optional system prompt injection for /v1/chat/completions.
++	// Disabled by default. When enabled, the prompt file content is prepended to messages.
++	SystemPrompt SystemPromptConfig `yaml:"system-prompt" json:"system-prompt"`
++}
++
++// SystemPromptConfig controls automatic system prompt injection for chat completions.
++type SystemPromptConfig struct {
++	// Enabled toggles system prompt injection. Default is false.
++	Enabled bool `yaml:"enabled" json:"enabled"`
++	// Mode controls how the prompt is injected: "prepend", "replace-first-system", "append-to-first-system".
++	Mode string `yaml:"mode" json:"mode"`
++	// File is the path to the system prompt text file.
++	File string `yaml:"file" json:"file"`
++	// MaxChars limits the maximum character count of the prompt file. Default is 20000.
++	MaxChars int `yaml:"max-chars" json:"max-chars"`
+ }
+ 
+ // StreamingConfig holds server streaming behavior configuration.
+diff --git a/internal/config/system_prompt.go b/internal/config/system_prompt.go
+new file mode 100644
+index 0000000..16a0825
+--- /dev/null
++++ b/internal/config/system_prompt.go
+@@ -0,0 +1,188 @@
++package config
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"unicode/utf8"
++)
++
++// InjectSystemPrompt takes raw JSON body bytes for a chat completions request
++// and injects the configured system prompt into the messages array.
++// Returns the (possibly modified) body, whether injection occurred, and any error.
++func InjectSystemPrompt(cfg *SDKConfig, body []byte) ([]byte, bool, error) {
++	prompt, ok, err := loadSystemPrompt(cfg)
++	if err != nil || !ok {
++		return body, false, err
++	}
++
++	var payload map[string]any
++	if err := json.Unmarshal(body, &payload); err != nil {
++		return nil, false, fmt.Errorf("parse request body: %w", err)
++	}
++
++	rawMessages, ok := payload["messages"].([]any)
++	if !ok {
++		// No messages array — pass through unchanged
++		return body, false, nil
++	}
++
++	systemMsg := map[string]any{"role": "system", "content": prompt}
++	mode := cfg.SystemPrompt.Mode
++	if mode == "" {
++		mode = "prepend"
++	}
++
++	switch mode {
++	case "replace-first-system":
++		for i, msg := range rawMessages {
++			if m, ok := msg.(map[string]any); ok && m["role"] == "system" {
++				rawMessages[i] = systemMsg
++				payload["messages"] = rawMessages
++				out, err := json.Marshal(payload)
++				return out, true, err
++			}
++		}
++		// No existing system message found — prepend
++		payload["messages"] = append([]any{systemMsg}, rawMessages...)
++	case "append-to-first-system":
++		for _, msg := range rawMessages {
++			if m, ok := msg.(map[string]any); ok && m["role"] == "system" {
++				old, _ := m["content"].(string)
++				if old == "" {
++					m["content"] = prompt
++				} else {
++					m["content"] = prompt + "\n\n" + old
++				}
++				payload["messages"] = rawMessages
++				out, err := json.Marshal(payload)
++				return out, true, err
++			}
++		}
++		// No existing system message found — prepend
++		payload["messages"] = append([]any{systemMsg}, rawMessages...)
++	default: // "prepend"
++		payload["messages"] = append([]any{systemMsg}, rawMessages...)
++	}
++
++	out, err := json.Marshal(payload)
++	return out, true, err
++}
++
++// InjectResponsesSystemPrompt takes raw JSON body bytes for a Responses API request
++// and injects the configured system prompt before any top-level instructions.
++// Returns the (possibly modified) body, whether injection occurred, and any error.
++func InjectResponsesSystemPrompt(cfg *SDKConfig, body []byte) ([]byte, bool, error) {
++	prompt, ok, err := loadSystemPrompt(cfg)
++	if err != nil || !ok {
++		return body, false, err
++	}
++
++	var payload map[string]any
++	if err := json.Unmarshal(body, &payload); err != nil {
++		return nil, false, fmt.Errorf("parse request body: %w", err)
++	}
++
++	existing, _ := payload["instructions"].(string)
++	if strings.HasPrefix(existing, prompt) {
++		return body, false, nil
++	}
++	if existing == "" {
++		payload["instructions"] = prompt
++	} else {
++		payload["instructions"] = prompt + "\n\n" + existing
++	}
++
++	out, err := json.Marshal(payload)
++	return out, true, err
++}
++
++// InjectClaudeSystemPrompt takes raw JSON body bytes for an Anthropic Messages request
++// and injects the configured system prompt before any existing top-level system content.
++// Returns the (possibly modified) body, whether injection occurred, and any error.
++func InjectClaudeSystemPrompt(cfg *SDKConfig, body []byte) ([]byte, bool, error) {
++	prompt, ok, err := loadSystemPrompt(cfg)
++	if err != nil || !ok {
++		return body, false, err
++	}
++
++	var payload map[string]any
++	if err := json.Unmarshal(body, &payload); err != nil {
++		return nil, false, fmt.Errorf("parse request body: %w", err)
++	}
++
++	systemPromptBlock := map[string]any{"type": "text", "text": prompt}
++	switch existing := payload["system"].(type) {
++	case []any:
++		if len(existing) > 0 {
++			if first, ok := existing[0].(map[string]any); ok {
++				if text, _ := first["text"].(string); strings.HasPrefix(text, prompt) {
++					return body, false, nil
++				}
++			}
++		}
++		payload["system"] = append([]any{systemPromptBlock}, existing...)
++	case string:
++		if strings.HasPrefix(existing, prompt) {
++			return body, false, nil
++		}
++		if existing == "" {
++			payload["system"] = prompt
++		} else {
++			payload["system"] = prompt + "\n\n" + existing
++		}
++	case nil:
++		payload["system"] = prompt
++	default:
++		payload["system"] = []any{systemPromptBlock, existing}
++	}
++
++	out, err := json.Marshal(payload)
++	return out, true, err
++}
++
++func loadSystemPrompt(cfg *SDKConfig) (string, bool, error) {
++	if cfg == nil || !cfg.SystemPrompt.Enabled {
++		return "", false, nil
++	}
++
++	file := strings.TrimSpace(cfg.SystemPrompt.File)
++	if file == "" {
++		return "", false, nil
++	}
++
++	promptBytes, err := os.ReadFile(expandHome(file))
++	if err != nil {
++		return "", false, fmt.Errorf("read system prompt file: %w", err)
++	}
++	prompt := strings.TrimSpace(string(promptBytes))
++	if prompt == "" {
++		return "", false, nil
++	}
++
++	maxChars := cfg.SystemPrompt.MaxChars
++	if maxChars <= 0 {
++		maxChars = 20000
++	}
++	if utf8.RuneCountInString(prompt) > maxChars {
++		return "", false, fmt.Errorf("system prompt too large: %d chars > %d", utf8.RuneCountInString(prompt), maxChars)
++	}
++
++	return prompt, true, nil
++}
++
++func expandHome(path string) string {
++	if path == "~" {
++		if home, err := os.UserHomeDir(); err == nil {
++			return home
++		}
++	}
++	if strings.HasPrefix(path, "~/") {
++		if home, err := os.UserHomeDir(); err == nil {
++			return filepath.Join(home, path[2:])
++		}
++	}
++	return path
++}
+diff --git a/internal/config/system_prompt_test.go b/internal/config/system_prompt_test.go
+new file mode 100644
+index 0000000..78d2759
+--- /dev/null
++++ b/internal/config/system_prompt_test.go
+@@ -0,0 +1,379 @@
++package config
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestInjectSystemPrompt(t *testing.T) {
++	// Helper to create a temp prompt file
++	writePrompt := func(t *testing.T, content string) string {
++		t.Helper()
++		f := filepath.Join(t.TempDir(), "prompt.txt")
++		if err := os.WriteFile(f, []byte(content), 0644); err != nil {
++			t.Fatal(err)
++		}
++		return f
++	}
++
++	body := func(messages ...map[string]any) []byte {
++		b, _ := json.Marshal(map[string]any{"model": "gpt-5.4-mini", "messages": messages})
++		return b
++	}
++
++	t.Run("disabled", func(t *testing.T) {
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: false}}
++		out, injected, err := InjectSystemPrompt(cfg, body(map[string]any{"role": "user", "content": "hi"}))
++		if err != nil || injected {
++			t.Fatalf("expected no injection, got injected=%v err=%v", injected, err)
++		}
++		if string(out) != string(body(map[string]any{"role": "user", "content": "hi"})) {
++			t.Fatal("body should be unchanged")
++		}
++	})
++
++	t.Run("nil config", func(t *testing.T) {
++		out, injected, err := InjectSystemPrompt(nil, []byte(`{"messages":[]}`))
++		if err != nil || injected {
++			t.Fatalf("expected no injection, got injected=%v err=%v", injected, err)
++		}
++		if string(out) != `{"messages":[]}` {
++			t.Fatal("body should be unchanged")
++		}
++	})
++
++	t.Run("empty file path", func(t *testing.T) {
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: ""}}
++		_, injected, err := InjectSystemPrompt(cfg, body(map[string]any{"role": "user", "content": "hi"}))
++		if err != nil || injected {
++			t.Fatalf("expected no injection, got injected=%v err=%v", injected, err)
++		}
++	})
++
++	t.Run("missing prompt file", func(t *testing.T) {
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: "/nonexistent/path.txt"}}
++		_, _, err := InjectSystemPrompt(cfg, body(map[string]any{"role": "user", "content": "hi"}))
++		if err == nil {
++			t.Fatal("expected error for missing file")
++		}
++	})
++
++	t.Run("empty prompt file", func(t *testing.T) {
++		f := writePrompt(t, "   \n  ")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		_, injected, err := InjectSystemPrompt(cfg, body(map[string]any{"role": "user", "content": "hi"}))
++		if err != nil || injected {
++			t.Fatalf("expected no injection for empty prompt, got injected=%v err=%v", injected, err)
++		}
++	})
++
++	t.Run("prepend no existing system", func(t *testing.T) {
++		f := writePrompt(t, "You are helpful.")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, Mode: "prepend", File: f}}
++		out, injected, err := InjectSystemPrompt(cfg, body(map[string]any{"role": "user", "content": "hi"}))
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		msgs := result["messages"].([]any)
++		first := msgs[0].(map[string]any)
++		if first["role"] != "system" || first["content"] != "You are helpful." {
++			t.Fatalf("unexpected first message: %v", first)
++		}
++		if len(msgs) != 2 {
++			t.Fatalf("expected 2 messages, got %d", len(msgs))
++		}
++	})
++
++	t.Run("prepend with existing system", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, Mode: "prepend", File: f}}
++		input := body(map[string]any{"role": "system", "content": "Old system"}, map[string]any{"role": "user", "content": "hi"})
++		out, injected, err := InjectSystemPrompt(cfg, input)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		msgs := result["messages"].([]any)
++		if len(msgs) != 3 {
++			t.Fatalf("expected 3 messages, got %d", len(msgs))
++		}
++		first := msgs[0].(map[string]any)
++		if first["content"] != "Global prompt" {
++			t.Fatalf("first should be injected prompt, got: %v", first["content"])
++		}
++		second := msgs[1].(map[string]any)
++		if second["content"] != "Old system" {
++			t.Fatalf("second should be old system, got: %v", second["content"])
++		}
++	})
++
++	t.Run("replace-first-system", func(t *testing.T) {
++		f := writePrompt(t, "Replacement")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, Mode: "replace-first-system", File: f}}
++		input := body(map[string]any{"role": "system", "content": "Old"}, map[string]any{"role": "user", "content": "hi"})
++		out, injected, err := InjectSystemPrompt(cfg, input)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		msgs := result["messages"].([]any)
++		if len(msgs) != 2 {
++			t.Fatalf("expected 2 messages, got %d", len(msgs))
++		}
++		first := msgs[0].(map[string]any)
++		if first["content"] != "Replacement" {
++			t.Fatalf("expected replaced content, got: %v", first["content"])
++		}
++	})
++
++	t.Run("append-to-first-system", func(t *testing.T) {
++		f := writePrompt(t, "Prepended")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, Mode: "append-to-first-system", File: f}}
++		input := body(map[string]any{"role": "system", "content": "Existing"}, map[string]any{"role": "user", "content": "hi"})
++		out, injected, err := InjectSystemPrompt(cfg, input)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		msgs := result["messages"].([]any)
++		first := msgs[0].(map[string]any)
++		expected := "Prepended\n\nExisting"
++		if first["content"] != expected {
++			t.Fatalf("expected %q, got %q", expected, first["content"])
++		}
++	})
++
++	t.Run("no messages field", func(t *testing.T) {
++		f := writePrompt(t, "Prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		input := []byte(`{"model":"gpt-5.4-mini"}`)
++		_, injected, err := InjectSystemPrompt(cfg, input)
++		if err != nil || injected {
++			t.Fatalf("expected no injection for missing messages, got injected=%v err=%v", injected, err)
++		}
++	})
++
++	t.Run("invalid JSON", func(t *testing.T) {
++		f := writePrompt(t, "Prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		_, _, err := InjectSystemPrompt(cfg, []byte(`not json`))
++		if err == nil {
++			t.Fatal("expected error for invalid JSON")
++		}
++	})
++
++	t.Run("prompt too large", func(t *testing.T) {
++		bigPrompt := make([]byte, 100)
++		for i := range bigPrompt {
++			bigPrompt[i] = 'a'
++		}
++		f := writePrompt(t, string(bigPrompt))
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f, MaxChars: 50}}
++		_, _, err := InjectSystemPrompt(cfg, body(map[string]any{"role": "user", "content": "hi"}))
++		if err == nil {
++			t.Fatal("expected error for oversized prompt")
++		}
++	})
++}
++
++func TestInjectResponsesSystemPrompt(t *testing.T) {
++	writePrompt := func(t *testing.T, content string) string {
++		t.Helper()
++		f := filepath.Join(t.TempDir(), "prompt.txt")
++		if err := os.WriteFile(f, []byte(content), 0644); err != nil {
++			t.Fatal(err)
++		}
++		return f
++	}
++
++	body := func(input ...any) []byte {
++		b, _ := json.Marshal(map[string]any{"model": "gpt-5.5", "input": input})
++		return b
++	}
++
++	userMsg := map[string]any{
++		"type":    "message",
++		"role":    "user",
++		"content": []any{map[string]any{"type": "input_text", "text": "hi"}},
++	}
++
++	t.Run("prepend to top-level instructions before Codex instructions", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, Mode: "prepend", File: f}}
++		inputBody, _ := json.Marshal(map[string]any{
++			"model":        "gpt-5.5",
++			"instructions": "Codex instructions",
++			"input":        []any{userMsg},
++		})
++		out, injected, err := InjectResponsesSystemPrompt(cfg, inputBody)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		if result["instructions"] != "Global prompt\n\nCodex instructions" {
++			t.Fatalf("unexpected instructions: %q", result["instructions"])
++		}
++		input := result["input"].([]any)
++		if len(input) != 1 {
++			t.Fatalf("input should remain unchanged, got %d items", len(input))
++		}
++	})
++
++	t.Run("prepend to instructions without existing instructions", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, Mode: "prepend", File: f}}
++		out, injected, err := InjectResponsesSystemPrompt(cfg, body(userMsg))
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		if result["instructions"] != "Global prompt" {
++			t.Fatalf("unexpected instructions: %q", result["instructions"])
++		}
++		input := result["input"].([]any)
++		if len(input) != 1 {
++			t.Fatalf("input should remain unchanged, got %d items", len(input))
++		}
++	})
++
++	t.Run("no input field still injects instructions", func(t *testing.T) {
++		f := writePrompt(t, "Prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		input := []byte(`{"model":"gpt-5.5"}`)
++		out, injected, err := InjectResponsesSystemPrompt(cfg, input)
++		if err != nil || !injected {
++			t.Fatalf("expected instructions injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		if result["instructions"] != "Prompt" {
++			t.Fatalf("unexpected instructions: %q", result["instructions"])
++		}
++	})
++
++	t.Run("already injected instructions", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		inputBody, _ := json.Marshal(map[string]any{
++			"model":        "gpt-5.5",
++			"instructions": "Global prompt\n\nCodex instructions",
++			"input":        []any{userMsg},
++		})
++		_, injected, err := InjectResponsesSystemPrompt(cfg, inputBody)
++		if err != nil || injected {
++			t.Fatalf("expected no duplicate injection, got injected=%v err=%v", injected, err)
++		}
++	})
++
++	t.Run("invalid JSON", func(t *testing.T) {
++		f := writePrompt(t, "Prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		_, _, err := InjectResponsesSystemPrompt(cfg, []byte(`not json`))
++		if err == nil {
++			t.Fatal("expected error for invalid JSON")
++		}
++	})
++}
++
++func TestInjectClaudeSystemPrompt(t *testing.T) {
++	writePrompt := func(t *testing.T, content string) string {
++		t.Helper()
++		f := filepath.Join(t.TempDir(), "prompt.txt")
++		if err := os.WriteFile(f, []byte(content), 0644); err != nil {
++			t.Fatal(err)
++		}
++		return f
++	}
++
++	t.Run("prepend before Claude Code system list", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		inputBody, _ := json.Marshal(map[string]any{
++			"model": "gpt-5.5",
++			"system": []any{
++				map[string]any{"type": "text", "text": "billing"},
++				map[string]any{"type": "text", "text": "You are Claude Code"},
++			},
++			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
++		})
++		out, injected, err := InjectClaudeSystemPrompt(cfg, inputBody)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		system := result["system"].([]any)
++		if len(system) != 3 {
++			t.Fatalf("expected 3 system items, got %d", len(system))
++		}
++		first := system[0].(map[string]any)
++		if first["type"] != "text" || first["text"] != "Global prompt" {
++			t.Fatalf("unexpected first system item: %v", first)
++		}
++		second := system[1].(map[string]any)
++		if second["text"] != "billing" {
++			t.Fatalf("old first system item should be second, got %v", second)
++		}
++	})
++
++	t.Run("prepend before string system", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		inputBody, _ := json.Marshal(map[string]any{"model": "gpt-5.5", "system": "Old system"})
++		out, injected, err := InjectClaudeSystemPrompt(cfg, inputBody)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		if result["system"] != "Global prompt\n\nOld system" {
++			t.Fatalf("unexpected system: %q", result["system"])
++		}
++	})
++
++	t.Run("missing system creates text system", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		inputBody, _ := json.Marshal(map[string]any{"model": "gpt-5.5"})
++		out, injected, err := InjectClaudeSystemPrompt(cfg, inputBody)
++		if err != nil || !injected {
++			t.Fatalf("expected injection, got injected=%v err=%v", injected, err)
++		}
++		var result map[string]any
++		json.Unmarshal(out, &result)
++		if result["system"] != "Global prompt" {
++			t.Fatalf("unexpected system: %q", result["system"])
++		}
++	})
++
++	t.Run("already injected list", func(t *testing.T) {
++		f := writePrompt(t, "Global prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		inputBody, _ := json.Marshal(map[string]any{
++			"model":  "gpt-5.5",
++			"system": []any{map[string]any{"type": "text", "text": "Global prompt"}},
++		})
++		_, injected, err := InjectClaudeSystemPrompt(cfg, inputBody)
++		if err != nil || injected {
++			t.Fatalf("expected no duplicate injection, got injected=%v err=%v", injected, err)
++		}
++	})
++
++	t.Run("invalid JSON", func(t *testing.T) {
++		f := writePrompt(t, "Prompt")
++		cfg := &SDKConfig{SystemPrompt: SystemPromptConfig{Enabled: true, File: f}}
++		_, _, err := InjectClaudeSystemPrompt(cfg, []byte(`not json`))
++		if err == nil {
++			t.Fatal("expected error for invalid JSON")
++		}
++	})
++}
+diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
+index 464f385..d15808d 100644
+--- a/sdk/api/handlers/claude/code_handlers.go
++++ b/sdk/api/handlers/claude/code_handlers.go
+@@ -16,6 +16,7 @@ import (
+ 	"net/http"
+ 
+ 	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+ 	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+@@ -76,6 +77,20 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if h.Cfg != nil {
++		if modified, injected, spErr := config.InjectClaudeSystemPrompt(h.Cfg, rawJSON); spErr != nil {
++			c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
++				Error: handlers.ErrorDetail{
++					Message: fmt.Sprintf("system prompt injection failed: %v", spErr),
++					Type:    "system_prompt_error",
++				},
++			})
++			return
++		} else if injected {
++			rawJSON = modified
++		}
++	}
++
+ 	// Check if the client requested a streaming response.
+ 	streamResult := gjson.GetBytes(rawJSON, "stream")
+ 	if !streamResult.Exists() || streamResult.Type == gjson.False {
+diff --git a/sdk/api/handlers/openai/openai_handlers.go b/sdk/api/handlers/openai/openai_handlers.go
+index cdb3c6c..30cead1 100644
+--- a/sdk/api/handlers/openai/openai_handlers.go
++++ b/sdk/api/handlers/openai/openai_handlers.go
+@@ -14,6 +14,7 @@ import (
+ 	"sync"
+ 
+ 	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+ 	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+@@ -113,6 +114,21 @@ func (h *OpenAIAPIHandler) ChatCompletions(c *gin.Context) {
+ 		return
+ 	}
+ 
++	// Inject system prompt if configured.
++	if h.Cfg != nil {
++		if modified, injected, spErr := config.InjectSystemPrompt(h.Cfg, rawJSON); spErr != nil {
++			c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
++				Error: handlers.ErrorDetail{
++					Message: fmt.Sprintf("system prompt injection failed: %v", spErr),
++					Type:    "system_prompt_error",
++				},
++			})
++			return
++		} else if injected {
++			rawJSON = modified
++		}
++	}
++
+ 	// Check if the client requested a streaming response.
+ 	streamResult := gjson.GetBytes(rawJSON, "stream")
+ 	stream := streamResult.Type == gjson.True
+diff --git a/sdk/api/handlers/openai/openai_responses_handlers.go b/sdk/api/handlers/openai/openai_responses_handlers.go
+index e9063b8..0cc84de 100644
+--- a/sdk/api/handlers/openai/openai_responses_handlers.go
++++ b/sdk/api/handlers/openai/openai_responses_handlers.go
+@@ -16,6 +16,7 @@ import (
+ 	"sort"
+ 
+ 	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
+ 	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+@@ -382,6 +383,20 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if h.Cfg != nil {
++		if modified, injected, spErr := config.InjectResponsesSystemPrompt(h.Cfg, rawJSON); spErr != nil {
++			c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
++				Error: handlers.ErrorDetail{
++					Message: fmt.Sprintf("system prompt injection failed: %v", spErr),
++					Type:    "system_prompt_error",
++				},
++			})
++			return
++		} else if injected {
++			rawJSON = modified
++		}
++	}
++
+ 	// Check if the client requested a streaming response.
+ 	streamResult := gjson.GetBytes(rawJSON, "stream")
+ 	if streamResult.Type == gjson.True {
