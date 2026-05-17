@@ -148,6 +148,19 @@ Then inspect `~/.cli-proxy-api/logs/`:
 - Token counting endpoints such as `/v1/messages/count_tokens`
 - Image/video/model/management endpoints
 
+
+---
+
+## Disclaimer
+
+This project only provides a reusable CLIProxyAPI system prompt injection patch for learning, research, self-hosted configuration, and downstream development.
+
+This repository does not include the author's real private system prompt, credentials, access tokens, API keys, OAuth tokens, or other sensitive local configuration.
+
+Users must provide their own `system_prompt.txt` and are responsible for its content, usage, compatibility, and runtime effects.
+
+This patch changes the prompt structure before requests are sent upstream. Test it carefully with your own clients, models, and routes before using it in production.
+
 ## Safety note for sharing
 
 This repository intentionally does **not** include a real `system_prompt.txt`. Put your own prompt in a local file and point `system-prompt.file` to it.
