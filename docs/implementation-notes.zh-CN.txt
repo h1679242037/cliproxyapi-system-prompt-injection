@@ -460,3 +460,21 @@ index 464f385e..d15808de 100644
  	// Check if the client requested a streaming response.
  	streamResult := gjson.GetBytes(rawJSON, "stream")
  	if !streamResult.Exists() || streamResult.Type == gjson.False {
+
+
+============================================================
+十二、2026-05-20 后续同步
+============================================================
+
+本地运行版本后续又补了一个边界：有些客户端会把 Responses 格式 payload 误发到 /v1/chat/completions。CPA 会先通过 shouldTreatAsResponsesFormat(...) 检测，再调用 ConvertOpenAIResponsesRequestToOpenAIChatCompletions(...) 转成 Chat Completions。
+
+旧补丁只在读取原始 rawJSON 后注入一次；如果原始 payload 没有 messages，InjectSystemPrompt 会按设计跳过。转换后如果不再补注入，就会漏掉 system prompt。
+
+新版补丁在转换后再次调用 InjectSystemPrompt，并更新错误信息为：
+
+  system prompt injection failed after responses conversion
+
+验证：
+- git apply --check 通过。
+- go test ./internal/config/ -run 'TestInject(SystemPrompt|ResponsesSystemPrompt|ClaudeSystemPrompt)' -v 通过。
+- go build -o /tmp/cpa-sp-test-build ./cmd/server 通过。

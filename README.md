@@ -81,6 +81,13 @@ CLIProxyAPI 会接收不同客户端的请求，再转发或转换到上游模�
 
 如果没有 `system`，则创建 `system = <system_prompt.txt>` 喵～
 
+
+### 4. Responses 格式误发到 `/v1/chat/completions`
+
+部分客户端会把 OpenAI Responses 形态的 payload（只有 `input` / `instructions`，没有 `messages`）发到 `/v1/chat/completions`。
+
+新版补丁会先按 CPA 原逻辑把这种 payload 转成 Chat Completions，再**二次执行 system prompt 注入**，避免第一次在原始 payload 上因为没有 `messages` 而跳过注入喵～
+
 ---
 
 ## 配置方法
@@ -282,3 +289,11 @@ MIT
 ---
 
 English documentation: [README.en.md](README.en.md)
+
+---
+
+## 2026-05-20 更新
+
+- 同步本地后续修复：当 Responses-style 请求误发到 `/v1/chat/completions` 并被 CPA 转换为 Chat Completions 后，会再次调用 `InjectSystemPrompt`。
+- 修复点：避免原始请求没有 `messages` 时第一次注入跳过，转换后却没有补注入。
+- 已在当前 upstream HEAD 上验证：`git apply --check`、`go test ./internal/config/ -run 'TestInject(SystemPrompt|ResponsesSystemPrompt|ClaudeSystemPrompt)' -v`、`go build -o /tmp/cpa-sp-test-build ./cmd/server`。

@@ -1,8 +1,8 @@
 diff --git a/config.example.yaml b/config.example.yaml
-index 464f97e..9b8e86f 100644
+index 959f1f4..1f950af 100644
 --- a/config.example.yaml
 +++ b/config.example.yaml
-@@ -434,3 +434,12 @@ nonstream-keepalive-interval: 0
+@@ -426,3 +426,12 @@ nonstream-keepalive-interval: 0
  #       params: # JSON paths (gjson/sjson syntax) to remove from the payload
  #         - "generationConfig.thinkingConfig.thinkingBudget"
  #         - "generationConfig.responseJsonSchema"
@@ -655,7 +655,7 @@ index 464f385..d15808d 100644
  	streamResult := gjson.GetBytes(rawJSON, "stream")
  	if !streamResult.Exists() || streamResult.Type == gjson.False {
 diff --git a/sdk/api/handlers/openai/openai_handlers.go b/sdk/api/handlers/openai/openai_handlers.go
-index cdb3c6c..30cead1 100644
+index cdb3c6c..eec8362 100644
 --- a/sdk/api/handlers/openai/openai_handlers.go
 +++ b/sdk/api/handlers/openai/openai_handlers.go
 @@ -14,6 +14,7 @@ import (
@@ -688,6 +688,26 @@ index cdb3c6c..30cead1 100644
  	// Check if the client requested a streaming response.
  	streamResult := gjson.GetBytes(rawJSON, "stream")
  	stream := streamResult.Type == gjson.True
+@@ -122,6 +138,19 @@ func (h *OpenAIAPIHandler) ChatCompletions(c *gin.Context) {
+ 	if shouldTreatAsResponsesFormat(rawJSON) {
+ 		modelName := gjson.GetBytes(rawJSON, "model").String()
+ 		rawJSON = responsesconverter.ConvertOpenAIResponsesRequestToOpenAIChatCompletions(modelName, rawJSON, stream)
++		if h.Cfg != nil {
++			if modified, injected, spErr := config.InjectSystemPrompt(h.Cfg, rawJSON); spErr != nil {
++				c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
++					Error: handlers.ErrorDetail{
++						Message: fmt.Sprintf("system prompt injection failed after responses conversion: %v", spErr),
++						Type:    "system_prompt_error",
++					},
++				})
++				return
++			} else if injected {
++				rawJSON = modified
++			}
++		}
+ 		stream = gjson.GetBytes(rawJSON, "stream").Bool()
+ 	}
+ 
 diff --git a/sdk/api/handlers/openai/openai_responses_handlers.go b/sdk/api/handlers/openai/openai_responses_handlers.go
 index e9063b8..0cc84de 100644
 --- a/sdk/api/handlers/openai/openai_responses_handlers.go

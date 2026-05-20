@@ -1,0 +1,52 @@
+=== RUN   TestInjectSystemPrompt
+=== RUN   TestInjectSystemPrompt/disabled
+=== RUN   TestInjectSystemPrompt/nil_config
+=== RUN   TestInjectSystemPrompt/empty_file_path
+=== RUN   TestInjectSystemPrompt/missing_prompt_file
+=== RUN   TestInjectSystemPrompt/empty_prompt_file
+=== RUN   TestInjectSystemPrompt/prepend_no_existing_system
+=== RUN   TestInjectSystemPrompt/prepend_with_existing_system
+=== RUN   TestInjectSystemPrompt/replace-first-system
+=== RUN   TestInjectSystemPrompt/append-to-first-system
+=== RUN   TestInjectSystemPrompt/no_messages_field
+=== RUN   TestInjectSystemPrompt/invalid_JSON
+=== RUN   TestInjectSystemPrompt/prompt_too_large
+--- PASS: TestInjectSystemPrompt (0.00s)
+    --- PASS: TestInjectSystemPrompt/disabled (0.00s)
+    --- PASS: TestInjectSystemPrompt/nil_config (0.00s)
+    --- PASS: TestInjectSystemPrompt/empty_file_path (0.00s)
+    --- PASS: TestInjectSystemPrompt/missing_prompt_file (0.00s)
+    --- PASS: TestInjectSystemPrompt/empty_prompt_file (0.00s)
+    --- PASS: TestInjectSystemPrompt/prepend_no_existing_system (0.00s)
+    --- PASS: TestInjectSystemPrompt/prepend_with_existing_system (0.00s)
+    --- PASS: TestInjectSystemPrompt/replace-first-system (0.00s)
+    --- PASS: TestInjectSystemPrompt/append-to-first-system (0.00s)
+    --- PASS: TestInjectSystemPrompt/no_messages_field (0.00s)
+    --- PASS: TestInjectSystemPrompt/invalid_JSON (0.00s)
+    --- PASS: TestInjectSystemPrompt/prompt_too_large (0.00s)
+=== RUN   TestInjectResponsesSystemPrompt
+=== RUN   TestInjectResponsesSystemPrompt/prepend_to_top-level_instructions_before_Codex_instructions
+=== RUN   TestInjectResponsesSystemPrompt/prepend_to_instructions_without_existing_instructions
+=== RUN   TestInjectResponsesSystemPrompt/no_input_field_still_injects_instructions
+=== RUN   TestInjectResponsesSystemPrompt/already_injected_instructions
+=== RUN   TestInjectResponsesSystemPrompt/invalid_JSON
+--- PASS: TestInjectResponsesSystemPrompt (0.00s)
+    --- PASS: TestInjectResponsesSystemPrompt/prepend_to_top-level_instructions_before_Codex_instructions (0.00s)
+    --- PASS: TestInjectResponsesSystemPrompt/prepend_to_instructions_without_existing_instructions (0.00s)
+    --- PASS: TestInjectResponsesSystemPrompt/no_input_field_still_injects_instructions (0.00s)
+    --- PASS: TestInjectResponsesSystemPrompt/already_injected_instructions (0.00s)
+    --- PASS: TestInjectResponsesSystemPrompt/invalid_JSON (0.00s)
+=== RUN   TestInjectClaudeSystemPrompt
+=== RUN   TestInjectClaudeSystemPrompt/prepend_before_Claude_Code_system_list
+=== RUN   TestInjectClaudeSystemPrompt/prepend_before_string_system
+=== RUN   TestInjectClaudeSystemPrompt/missing_system_creates_text_system
+=== RUN   TestInjectClaudeSystemPrompt/already_injected_list
+=== RUN   TestInjectClaudeSystemPrompt/invalid_JSON
+--- PASS: TestInjectClaudeSystemPrompt (0.00s)
+    --- PASS: TestInjectClaudeSystemPrompt/prepend_before_Claude_Code_system_list (0.00s)
+    --- PASS: TestInjectClaudeSystemPrompt/prepend_before_string_system (0.00s)
+    --- PASS: TestInjectClaudeSystemPrompt/missing_system_creates_text_system (0.00s)
+    --- PASS: TestInjectClaudeSystemPrompt/already_injected_list (0.00s)
+    --- PASS: TestInjectClaudeSystemPrompt/invalid_JSON (0.00s)
+PASS
+ok  	github.com/router-for-me/CLIProxyAPI/v7/internal/config	0.009s

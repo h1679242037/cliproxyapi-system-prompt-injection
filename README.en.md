@@ -164,3 +164,11 @@ This patch changes the prompt structure before requests are sent upstream. Test 
 ## Safety note for sharing
 
 This repository intentionally does **not** include a real `system_prompt.txt`. Put your own prompt in a local file and point `system-prompt.file` to it.
+
+---
+
+## 2026-05-20 update
+
+- Synced a later local fix: when a Responses-style payload is sent to `/v1/chat/completions` and CPA converts it to Chat Completions, the handler runs `InjectSystemPrompt` again after conversion.
+- This prevents injection from being skipped when the original payload has no `messages` array.
+- Verified against current upstream HEAD with `git apply --check`, the focused config tests, and `go build`.
